@@ -736,6 +736,485 @@ pub(crate) fn insert_compact_path(
     Ok(())
 }
 
+static NULL_VALUE: Value = Value::Null;
+
+/// Stack-allocated slice of immutable JSON layers (oldest/base first, newest/top last),
+/// representing the logical result of `type_aware_deep_merge` without cloning.
+pub(crate) enum ValueLayers<'a> {
+    Inline {
+        buf: [&'a Value; 8],
+        len: usize,
+    },
+    Heap(Vec<&'a Value>),
+}
+
+impl<'a> ValueLayers<'a> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Inline {
+            buf: [&NULL_VALUE; 8],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_slice(layers: &[&'a Value]) -> Self {
+        if layers.len() <= 8 {
+            let mut buf = [&NULL_VALUE; 8];
+            buf[..layers.len()].copy_from_slice(layers);
+            Self::Inline {
+                buf,
+                len: layers.len(),
+            }
+        } else {
+            Self::Heap(layers.to_vec())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, value: &'a Value) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(16);
+                    v.extend_from_slice(buf);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[&'a Value] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Push `v` into `out` following `type_aware_deep_merge` semantics:
+/// - `Null` does not overwrite a non-null value.
+/// - `Object` merges with `Object`, `Array` merges with `Array`.
+/// - Mismatched `Object`/`Array` keeps the existing container (matching `type_aware_deep_merge`).
+/// - Non-null scalar replaces any previous value.
+#[inline]
+fn push_merged_layer<'a>(out: &mut ValueLayers<'a>, v: &'a Value) {
+    if v.is_null() {
+        if out.is_empty() {
+            out.push(v);
+        }
+        return;
+    }
+    let slice = out.as_slice();
+    if let Some(first) = slice.first() {
+        match (first, v) {
+            (Value::Object(_), Value::Object(_)) | (Value::Array(_), Value::Array(_)) => {
+                out.push(v);
+            }
+            (Value::Object(_), Value::Array(_)) | (Value::Array(_), Value::Object(_)) => {
+                // `type_aware_deep_merge` ignores Object<-Array and Array<-Object
+            }
+            _ => {
+                out.clear();
+                out.push(v);
+            }
+        }
+    } else {
+        out.push(v);
+    }
+}
+
+pub(crate) fn resolve_layered_typename<'a>(
+    layers: &[&'a Value],
+    schema: &Schema,
+) -> Option<&'a str> {
+    let mut resolved: Option<&'a str> = None;
+    for layer in layers {
+        if let Some(t) = layer
+            .as_object()
+            .and_then(|o| o.get(TYPENAME))
+            .and_then(|v| v.as_str())
+        {
+            match resolved {
+                None => resolved = Some(t),
+                Some(prev) => {
+                    if !schema.is_subtype(t, prev) {
+                        resolved = Some(t);
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+pub(crate) fn resolve_layered_key<'a>(layers: &[&'a Value], key: &str) -> ValueLayers<'a> {
+    let mut out = ValueLayers::new();
+    for layer in layers {
+        if let Value::Object(o) = layer
+            && let Some(v) = o.get(key)
+        {
+            push_merged_layer(&mut out, v);
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_layered_key_value<'a>(
+    layers: &[&'a Value],
+    key: &str,
+) -> Option<(&'a ByteString, ValueLayers<'a>)> {
+    let mut found_key: Option<&'a ByteString> = None;
+    let mut out = ValueLayers::new();
+    for layer in layers {
+        if let Value::Object(o) = layer
+            && let Some((k, v)) = o.get_key_value(key)
+        {
+            if found_key.is_none() {
+                found_key = Some(k);
+            }
+            push_merged_layer(&mut out, v);
+        }
+    }
+    found_key.map(|k| (k, out))
+}
+
+pub(crate) fn resolve_layered_index<'a>(layers: &[&'a Value], index: usize) -> ValueLayers<'a> {
+    let mut out = ValueLayers::new();
+    for layer in layers {
+        if let Value::Array(a) = layer
+            && let Some(v) = a.get(index)
+        {
+            push_merged_layer(&mut out, v);
+        }
+    }
+    out
+}
+
+pub(crate) fn layered_array_len(layers: &[&Value]) -> Option<usize> {
+    let mut max_len: Option<usize> = None;
+    for layer in layers {
+        if let Value::Array(a) = layer {
+            max_len = Some(max_len.map_or(a.len(), |m| m.max(a.len())));
+        }
+    }
+    max_len
+}
+
+pub(crate) fn layered_is_object(layers: &[&Value]) -> bool {
+    layers.iter().any(|l| l.is_object())
+}
+
+pub(crate) fn layered_is_object_of_type(
+    layers: &[&Value],
+    schema: &Schema,
+    maybe_type: &str,
+) -> bool {
+    if !layered_is_object(layers) {
+        return false;
+    }
+    resolve_layered_typename(layers, schema).is_none_or(|typename| {
+        typename == maybe_type || schema.is_subtype(maybe_type, typename)
+    })
+}
+
+pub(crate) fn materialize_layers(layers: &[&Value], schema: &Schema) -> Value {
+    let mut iter = layers.iter();
+    let Some(first) = iter.next() else {
+        return Value::Null;
+    };
+    let mut merged = (*first).clone();
+    for layer in iter {
+        merged.type_aware_deep_merge((*layer).clone(), schema);
+    }
+    merged
+}
+
+pub(crate) fn is_path_null_or_missing_layered(
+    layers: &[&Value],
+    schema: &Schema,
+    path: &Path,
+) -> bool {
+    if layers.len() == 1 {
+        return layers[0]
+            .get_path(schema, path)
+            .map(|value| value.is_null())
+            .unwrap_or(true);
+    }
+    let mut is_null_or_missing = true;
+    let mut keys = Vec::new();
+    select_values_and_compact_paths_layered(layers, schema, path, &mut keys, |_p, leaf| {
+        is_null_or_missing = leaf.iter().all(|v| v.is_null());
+    });
+    is_null_or_missing
+}
+
+pub(crate) fn select_values_and_compact_paths_layered<'a, F>(
+    layers: &[&'a Value],
+    schema: &Schema,
+    path: &'a Path,
+    keys: &mut Vec<ByteString>,
+    mut f: F,
+) where
+    F: FnMut(&[CompactPathElement], &[&'a Value]),
+{
+    if layers.len() == 1 {
+        select_values_and_compact_paths(layers[0], schema, path, keys, |p, v| f(p, &[v]));
+        return;
+    }
+
+    let mut key_indices = Vec::with_capacity(path.0.len());
+    for elem in &path.0 {
+        if let PathElement::Key(k, _) = elem {
+            let idx = if let Some(pos) =
+                keys.iter().position(|existing| existing.as_str() == k.as_str())
+            {
+                pos as u32
+            } else {
+                let idx = keys.len() as u32;
+                keys.push(ByteString::from(k.as_str()));
+                idx
+            };
+            key_indices.push(idx);
+        } else {
+            key_indices.push(u32::MAX);
+        }
+    }
+
+    let mut parent = Vec::with_capacity(path.0.len());
+    iterate_path_compact_layered(schema, &mut parent, &path.0, &key_indices, layers, &mut f);
+}
+
+fn iterate_path_compact_layered<'a, F>(
+    schema: &Schema,
+    parent: &mut Vec<CompactPathElement>,
+    path: &'a [PathElement],
+    key_indices: &[u32],
+    layers: &[&'a Value],
+    f: &mut F,
+) where
+    F: FnMut(&[CompactPathElement], &[&'a Value]),
+{
+    if layers.is_empty() {
+        return;
+    }
+    if layers.len() == 1 {
+        iterate_path_compact(schema, parent, path, key_indices, layers[0], &mut |p, v| {
+            f(p, &[v])
+        });
+        return;
+    }
+
+    match path.first() {
+        None => f(parent, layers),
+        Some(PathElement::Flatten(type_conditions)) => {
+            if let Some(len) = layered_array_len(layers) {
+                for i in 0..len {
+                    let elem = resolve_layered_index(layers, i);
+                    let elem_slice = elem.as_slice();
+                    if let Some(tc) = type_conditions {
+                        if !tc.is_empty() {
+                            if layered_is_object(elem_slice)
+                                && let Some(type_name) =
+                                    resolve_layered_typename(elem_slice, schema)
+                                && tc.iter().any(|tc| tc.as_str() == type_name)
+                            {
+                                parent.push(CompactPathElement::Index(i));
+                                iterate_path_compact_layered(
+                                    schema,
+                                    parent,
+                                    &path[1..],
+                                    &key_indices[1..],
+                                    elem_slice,
+                                    f,
+                                );
+                                parent.pop();
+                            }
+
+                            if let Some(inner_len) = layered_array_len(elem_slice) {
+                                for j in 0..inner_len {
+                                    let inner = resolve_layered_index(elem_slice, j);
+                                    let inner_slice = inner.as_slice();
+                                    if layered_is_object(inner_slice)
+                                        && let Some(type_name) =
+                                            resolve_layered_typename(inner_slice, schema)
+                                        && tc.iter().any(|tc| tc.as_str() == type_name)
+                                    {
+                                        parent.push(CompactPathElement::Index(j));
+                                        iterate_path_compact_layered(
+                                            schema,
+                                            parent,
+                                            &path[1..],
+                                            &key_indices[1..],
+                                            inner_slice,
+                                            f,
+                                        );
+                                        parent.pop();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        parent.push(CompactPathElement::Index(i));
+                        iterate_path_compact_layered(
+                            schema,
+                            parent,
+                            &path[1..],
+                            &key_indices[1..],
+                            elem_slice,
+                            f,
+                        );
+                        parent.pop();
+                    }
+                }
+            }
+        }
+        Some(PathElement::Index(i)) => {
+            let elem = resolve_layered_index(layers, *i);
+            if !elem.is_empty() {
+                parent.push(CompactPathElement::Index(*i));
+                iterate_path_compact_layered(
+                    schema,
+                    parent,
+                    &path[1..],
+                    &key_indices[1..],
+                    elem.as_slice(),
+                    f,
+                );
+                parent.pop();
+            }
+        }
+        Some(PathElement::Key(k, type_conditions)) => {
+            let k_idx = key_indices[0];
+            if let Some(tc) = type_conditions {
+                if !tc.is_empty() {
+                    if layered_is_object(layers) {
+                        let child = resolve_layered_key(layers, k.as_str());
+                        let child_slice = child.as_slice();
+                        if !child_slice.is_empty()
+                            && let Some(type_name) = resolve_layered_typename(child_slice, schema)
+                            && tc.iter().any(|tc| tc.as_str() == type_name)
+                        {
+                            parent.push(CompactPathElement::Key(k_idx));
+                            iterate_path_compact_layered(
+                                schema,
+                                parent,
+                                &path[1..],
+                                &key_indices[1..],
+                                child_slice,
+                                f,
+                            );
+                            parent.pop();
+                        }
+                    } else if let Some(len) = layered_array_len(layers) {
+                        for i in 0..len {
+                            let elem = resolve_layered_index(layers, i);
+                            let elem_slice = elem.as_slice();
+                            if layered_is_object(elem_slice)
+                                && let Some(type_name) =
+                                    resolve_layered_typename(elem_slice, schema)
+                                && tc.iter().any(|tc| tc.as_str() == type_name)
+                            {
+                                parent.push(CompactPathElement::Index(i));
+                                iterate_path_compact_layered(
+                                    schema,
+                                    parent,
+                                    path,
+                                    key_indices,
+                                    elem_slice,
+                                    f,
+                                );
+                                parent.pop();
+                            }
+                        }
+                    }
+                }
+            } else if layered_is_object(layers) {
+                let child = resolve_layered_key(layers, k.as_str());
+                if !child.is_empty() {
+                    parent.push(CompactPathElement::Key(k_idx));
+                    iterate_path_compact_layered(
+                        schema,
+                        parent,
+                        &path[1..],
+                        &key_indices[1..],
+                        child.as_slice(),
+                        f,
+                    );
+                    parent.pop();
+                }
+            } else if let Some(len) = layered_array_len(layers) {
+                for i in 0..len {
+                    let elem = resolve_layered_index(layers, i);
+                    parent.push(CompactPathElement::Index(i));
+                    iterate_path_compact_layered(
+                        schema,
+                        parent,
+                        path,
+                        key_indices,
+                        elem.as_slice(),
+                        f,
+                    );
+                    parent.pop();
+                }
+            }
+        }
+        Some(PathElement::Fragment(name)) => {
+            if layered_is_object_of_type(layers, schema, name) {
+                iterate_path_compact_layered(
+                    schema,
+                    parent,
+                    &path[1..],
+                    &key_indices[1..],
+                    layers,
+                    f,
+                );
+            } else if let Some(len) = layered_array_len(layers) {
+                for i in 0..len {
+                    let elem = resolve_layered_index(layers, i);
+                    parent.push(CompactPathElement::Index(i));
+                    iterate_path_compact_layered(
+                        schema,
+                        parent,
+                        path,
+                        key_indices,
+                        elem.as_slice(),
+                        f,
+                    );
+                    parent.pop();
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn select_values_and_compact_paths<'a, F>(
     data: &'a Value,
     schema: &Schema,
@@ -1891,5 +2370,67 @@ mod tests {
             serde_json::to_string(&path).unwrap(),
             "[\"k\",\"... on T\",\"@\",\"arr\",3]",
         );
+    }
+
+    #[test]
+    fn test_layered_overlay_matches_type_aware_deep_merge() {
+        let schema = test_schema();
+        let base = json!({
+            "items": [
+                { "__typename": "A", "id": "1", "price": 100 },
+                { "__typename": "I", "id": "2", "price": 200 }
+            ]
+        });
+        let delta = json!({
+            "items": [
+                { "__typename": "I", "weight": 10, "price": null },
+                { "__typename": "A", "weight": 20 },
+                { "__typename": "B", "id": "3" }
+            ]
+        });
+
+        let mut merged = base.clone();
+        merged.type_aware_deep_merge(delta.clone(), &schema);
+
+        let path = Path(vec![
+            PathElement::Key("items".to_string(), None),
+            PathElement::Flatten(None),
+        ]);
+        let layers = [&base, &delta];
+
+        let mut keys = Vec::new();
+        let mut results = Vec::new();
+        select_values_and_compact_paths_layered(&layers, &schema, &path, &mut keys, |p, leaf| {
+            let typename = resolve_layered_typename(leaf, &schema).map(str::to_string);
+            let price = resolve_layered_key(leaf, "price");
+            let price_val = if price.is_empty() {
+                None
+            } else {
+                Some(materialize_layers(price.as_slice(), &schema))
+            };
+            let weight = resolve_layered_key(leaf, "weight");
+            let weight_val = if weight.is_empty() {
+                None
+            } else {
+                Some(materialize_layers(weight.as_slice(), &schema))
+            };
+            results.push((p.to_vec(), typename, price_val, weight_val));
+        });
+
+        assert_eq!(results.len(), 3);
+        // Item 0: concrete subtype "A" preserved over interface "I"; null price does not overwrite 100
+        assert_eq!(results[0].1.as_deref(), Some("A"));
+        assert_eq!(results[0].2, Some(json!(100)));
+        assert_eq!(results[0].3, Some(json!(10)));
+        // Item 1: concrete subtype "A" overwrites interface "I"
+        assert_eq!(results[1].1.as_deref(), Some("A"));
+        assert_eq!(results[1].2, Some(json!(200)));
+        assert_eq!(results[1].3, Some(json!(20)));
+        // Item 2: only present in delta (longer array)
+        assert_eq!(results[2].1.as_deref(), Some("B"));
+        assert_eq!(results[2].2, None);
+        assert_eq!(results[2].3, None);
+
+        assert_eq!(materialize_layers(&layers, &schema), merged);
     }
 }

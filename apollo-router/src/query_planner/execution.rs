@@ -25,6 +25,8 @@ use crate::json_ext::Path;
 use crate::json_ext::PathElement;
 use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
+use crate::json_ext::ValueLayers;
+use crate::json_ext::materialize_layers;
 use crate::plugins::subscription::SubscriptionConfig;
 use crate::query_planner::CONDITION_ELSE_SPAN_NAME;
 use crate::query_planner::CONDITION_IF_SPAN_NAME;
@@ -173,13 +175,14 @@ impl PlanNode {
                     let mut results = Vec::with_capacity(nodes.len());
                     async {
                         let parent_ref: &Value = &*value;
+                        let parent_layers = [parent_ref];
                         let mut stream: stream::FuturesUnordered<_> = nodes
                             .iter()
                             .map(|plan| {
                                 plan.execute_recursively(
                                     parameters,
                                     current_dir,
-                                    parent_ref,
+                                    &parent_layers,
                                     sender.clone(),
                                 )
                                 .in_current_span()
@@ -352,8 +355,9 @@ impl PlanNode {
                     errors
                 }
                 PlanNode::Fetch(_) | PlanNode::Subscription { .. } => {
+                    let parent_layers = [&*value];
                     let (v, err) = self
-                        .execute_recursively(parameters, current_dir, value, sender)
+                        .execute_recursively(parameters, current_dir, &parent_layers, sender)
                         .await;
                     value.type_aware_deep_merge(v, parameters.schema);
                     err
@@ -366,7 +370,7 @@ impl PlanNode {
         &'a self,
         parameters: &'a ExecutionParameters<'a>,
         current_dir: &'a Path,
-        parent_value: &'a Value,
+        parent_layers: &'a [&'a Value],
         sender: mpsc::Sender<Response>,
     ) -> future::BoxFuture<'a, (Value, Vec<Error>)> {
         Box::pin(async move {
@@ -379,7 +383,7 @@ impl PlanNode {
                     if nodes.is_empty() {
                         return (Value::default(), Vec::new());
                     }
-                    if parent_value.is_null() {
+                    if parent_layers.iter().all(|v| v.is_null()) {
                         let mut v = Value::default();
                         let err = self
                             .execute_into(parameters, current_dir, &mut v, sender)
@@ -389,7 +393,7 @@ impl PlanNode {
                     if nodes.len() == 1 {
                         return async {
                             nodes[0]
-                                .execute_recursively(parameters, current_dir, parent_value, sender)
+                                .execute_recursively(parameters, current_dir, parent_layers, sender)
                                 .in_current_span()
                                 .await
                         }
@@ -399,24 +403,31 @@ impl PlanNode {
                         ))
                         .await;
                     }
-                    let mut working = parent_value.clone();
                     value = Value::default();
                     errors = Vec::new();
-                    let last_idx = nodes.len() - 1;
                     async {
-                        for (idx, node) in nodes.iter().enumerate() {
-                            let (v, err) = node
-                                .execute_recursively(
+                        for node in nodes {
+                            let (v, err) = if value.is_null() {
+                                node.execute_recursively(
                                     parameters,
                                     current_dir,
-                                    &working,
+                                    parent_layers,
                                     sender.clone(),
                                 )
                                 .in_current_span()
-                                .await;
-                            if idx < last_idx {
-                                working.type_aware_deep_merge(v.clone(), parameters.schema);
-                            }
+                                .await
+                            } else {
+                                let mut combined = ValueLayers::from_slice(parent_layers);
+                                combined.push(&value);
+                                node.execute_recursively(
+                                    parameters,
+                                    current_dir,
+                                    combined.as_slice(),
+                                    sender.clone(),
+                                )
+                                .in_current_span()
+                                .await
+                            };
                             value.type_aware_deep_merge(v, parameters.schema);
                             errors.extend(err);
                         }
@@ -437,7 +448,7 @@ impl PlanNode {
                                 plan.execute_recursively(
                                     parameters,
                                     current_dir,
-                                    parent_value,
+                                    parent_layers,
                                     sender.clone(),
                                 )
                                 .in_current_span()
@@ -463,7 +474,7 @@ impl PlanNode {
                             parameters,
                             // this is the only command that actually changes the "current dir"
                             &current_dir,
-                            parent_value,
+                            parent_layers,
                             sender,
                         )
                         .instrument(tracing::info_span!(
@@ -489,10 +500,10 @@ impl PlanNode {
                                 .build(),
                         ];
                     } else {
-                        match Variables::new(
+                        match Variables::new_layered(
                             &[],
                             &subscription_node.variable_usages,
-                            parent_value,
+                            parent_layers,
                             current_dir,
                             parameters.supergraph_request,
                             parameters.schema,
@@ -544,10 +555,10 @@ impl PlanNode {
                         value = Value::Object(Object::default());
                         errors = Vec::new();
                     } else {
-                        match Variables::new(
+                        match Variables::new_layered(
                             &fetch_node.requires,
                             &fetch_node.variable_usages,
-                            parent_value,
+                            parent_layers,
                             current_dir,
                             parameters.supergraph_request,
                             parameters.schema.as_ref(),
@@ -621,7 +632,7 @@ impl PlanNode {
                     primary: Primary { node, .. },
                     deferred,
                 } => {
-                    value = parent_value.clone();
+                    value = materialize_layers(parent_layers, parameters.schema);
                     errors = Vec::new();
                     async {
                         let mut deferred_fetches: HashMap<
@@ -637,7 +648,7 @@ impl PlanNode {
                             let fut = deferred_node
                                 .execute(
                                     parameters,
-                                    parent_value,
+                                    &value,
                                     sender.clone(),
                                     &primary_sender,
                                     &mut deferred_fetches,
@@ -652,6 +663,7 @@ impl PlanNode {
                         });
 
                         if let Some(node) = node {
+                            let value_layers = [&value];
                             let (v, err) = node
                                 .execute_recursively(
                                     &ExecutionParameters {
@@ -673,7 +685,7 @@ impl PlanNode {
                                         is_deferred: parameters.is_deferred,
                                     },
                                     current_dir,
-                                    &value,
+                                    &value_layers,
                                     sender,
                                 )
                                 .instrument(tracing::info_span!(
@@ -721,7 +733,7 @@ impl PlanNode {
                                     .execute_recursively(
                                         parameters,
                                         current_dir,
-                                        parent_value,
+                                        parent_layers,
                                         sender.clone(),
                                     )
                                     .instrument(tracing::info_span!(
@@ -741,7 +753,7 @@ impl PlanNode {
                                 .execute_recursively(
                                     parameters,
                                     current_dir,
-                                    parent_value,
+                                    parent_layers,
                                     sender.clone(),
                                 )
                                 .instrument(tracing::info_span!(
@@ -845,6 +857,7 @@ impl DeferredNode {
             let deferred_fetches = HashMap::new();
 
             if let Some(node) = deferred_inner {
+                let value_layers = [&value];
                 let (mut v, err) = node
                     .execute_recursively(
                         &ExecutionParameters {
@@ -861,7 +874,7 @@ impl DeferredNode {
                             is_deferred: true,
                         },
                         &Path::default(),
-                        &value,
+                        &value_layers,
                         tx.clone(),
                     )
                     .instrument(tracing::info_span!(

@@ -5,11 +5,169 @@ use apollo_federation::query_plan::requires_selection::Selection;
 use serde_json_bytes::ByteString;
 use serde_json_bytes::Entry;
 
+use crate::json_ext;
 use crate::json_ext::Object;
 use crate::json_ext::Value;
 use crate::json_ext::ValueExt;
 use crate::spec::Schema;
 use crate::spec::TYPENAME;
+
+pub(crate) fn execute_selection_set_layered<'a>(
+    input_layers: &[&'a Value],
+    selections: &[Selection],
+    schema: &Schema,
+    mut current_type: Option<&'a str>,
+) -> Value {
+    if input_layers.len() == 1 {
+        return execute_selection_set(input_layers[0], selections, schema, current_type);
+    }
+    if !json_ext::layered_is_object(input_layers) {
+        return Value::Null;
+    }
+
+    current_type = json_ext::resolve_layered_typename(input_layers, schema).or(current_type);
+    let mut current_extended_type: Option<Option<&ExtendedType>> = None;
+
+    let mut output = Object::with_capacity(selections.len());
+    for selection in selections {
+        match selection {
+            Selection::Field(Field {
+                alias,
+                name,
+                selections,
+            }) => {
+                let selection_name = alias.as_ref().map(|a| a.as_str()).unwrap_or(name.as_str());
+
+                if selection_name == TYPENAME && selections.is_empty() {
+                    if let Some(ty) = current_type {
+                        if let Some((key, _)) =
+                            json_ext::resolve_layered_key_value(input_layers, selection_name)
+                        {
+                            output.insert(key.clone(), Value::String(ByteString::from(ty)));
+                        } else {
+                            output.insert(
+                                ByteString::from(selection_name),
+                                Value::String(ByteString::from(ty)),
+                            );
+                        }
+                        continue;
+                    }
+                }
+
+                match json_ext::resolve_layered_key_value(input_layers, selection_name) {
+                    None => {
+                        if name == TYPENAME {
+                            if let Some(ty) = current_type {
+                                output.insert(
+                                    ByteString::from(selection_name.to_owned()),
+                                    Value::String(ByteString::from(ty.to_owned())),
+                                );
+                                continue;
+                            }
+                        }
+                        let field_type = lookup_field_type(
+                            &mut current_extended_type,
+                            current_type,
+                            schema,
+                            name.as_str(),
+                        );
+                        if field_type
+                            .as_ref()
+                            .map(|ty| !ty.is_non_null())
+                            .unwrap_or(false)
+                        {
+                            output.insert(ByteString::from(selection_name.to_owned()), Value::Null);
+                        } else {
+                            return Value::Null;
+                        }
+                    }
+                    Some((key, val_layers)) => {
+                        let val_slice = val_layers.as_slice();
+                        if let Some(len) = json_ext::layered_array_len(val_slice) {
+                            let inner_type = if !selections.is_empty() {
+                                lookup_field_type(
+                                    &mut current_extended_type,
+                                    current_type,
+                                    schema,
+                                    name.as_str(),
+                                )
+                                .map(|ty| ty.inner_named_type().as_str())
+                            } else {
+                                None
+                            };
+                            let mut selected = Vec::with_capacity(len);
+                            for i in 0..len {
+                                let elem = json_ext::resolve_layered_index(val_slice, i);
+                                let elem_slice = elem.as_slice();
+                                if !selections.is_empty() {
+                                    selected.push(execute_selection_set_layered(
+                                        elem_slice,
+                                        selections,
+                                        schema,
+                                        inner_type,
+                                    ));
+                                } else {
+                                    selected.push(json_ext::materialize_layers(elem_slice, schema));
+                                }
+                            }
+                            output.insert(key.clone(), Value::Array(selected));
+                        } else if !selections.is_empty() {
+                            let inner_type = lookup_field_type(
+                                &mut current_extended_type,
+                                current_type,
+                                schema,
+                                name.as_str(),
+                            )
+                            .map(|ty| ty.inner_named_type().as_str());
+                            output.insert(
+                                key.clone(),
+                                execute_selection_set_layered(
+                                    val_slice, selections, schema, inner_type,
+                                ),
+                            );
+                        } else if val_slice.len() == 1 {
+                            output.insert(key.clone(), val_slice[0].clone());
+                        } else {
+                            output.insert(
+                                key.clone(),
+                                json_ext::materialize_layers(val_slice, schema),
+                            );
+                        }
+                    }
+                }
+            }
+            Selection::InlineFragment(InlineFragment {
+                type_condition,
+                selections,
+            }) => match type_condition {
+                None => continue,
+                Some(condition) => {
+                    if type_condition_matches(schema, current_type, condition)
+                        && let Value::Object(selected) = execute_selection_set_layered(
+                            input_layers,
+                            selections,
+                            schema,
+                            current_type,
+                        )
+                    {
+                        for (key, value) in selected.into_iter() {
+                            match output.entry(key) {
+                                Entry::Vacant(e) => {
+                                    e.insert(value);
+                                }
+                                Entry::Occupied(e) => {
+                                    e.into_mut().type_aware_deep_merge(value, schema);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    Value::Object(output)
+}
 
 #[inline]
 fn lookup_field_type<'s>(
