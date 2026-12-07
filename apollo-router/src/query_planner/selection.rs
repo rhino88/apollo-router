@@ -11,6 +11,23 @@ use crate::json_ext::ValueExt;
 use crate::spec::Schema;
 use crate::spec::TYPENAME;
 
+#[inline]
+fn lookup_field_type<'s>(
+    current_extended_type: &mut Option<Option<&'s ExtendedType>>,
+    current_type: Option<&str>,
+    schema: &'s Schema,
+    field_name: &str,
+) -> Option<&'s apollo_compiler::ast::Type> {
+    let ty = *current_extended_type.get_or_insert_with(|| {
+        current_type.and_then(|t| schema.supergraph_schema().types.get(t))
+    });
+    ty.and_then(|ty| match ty {
+        ExtendedType::Object(o) => o.fields.get(field_name).map(|f| &f.ty),
+        ExtendedType::Interface(i) => i.fields.get(field_name).map(|f| &f.ty),
+        _ => None,
+    })
+}
+
 pub(crate) fn execute_selection_set<'a>(
     input_content: &'a Value,
     selections: &[Selection],
@@ -27,6 +44,8 @@ pub(crate) fn execute_selection_set<'a>(
         .and_then(|v| v.as_str())
         .or(current_type);
 
+    let mut current_extended_type: Option<Option<&ExtendedType>> = None;
+
     let mut output = Object::with_capacity(selections.len());
     for selection in selections {
         match selection {
@@ -36,21 +55,6 @@ pub(crate) fn execute_selection_set<'a>(
                 selections,
             }) => {
                 let selection_name = alias.as_ref().map(|a| a.as_str()).unwrap_or(name.as_str());
-                let field_type = current_type.and_then(|t| {
-                    schema
-                        .supergraph_schema()
-                        .types
-                        .get(t)
-                        .and_then(|ty| match ty {
-                            apollo_compiler::schema::ExtendedType::Object(o) => {
-                                o.fields.get(name.as_str()).map(|f| &f.ty)
-                            }
-                            apollo_compiler::schema::ExtendedType::Interface(i) => {
-                                i.fields.get(name.as_str()).map(|f| &f.ty)
-                            }
-                            _ => None,
-                        })
-                });
 
                 match content.get_key_value(selection_name) {
                     None => {
@@ -69,6 +73,8 @@ pub(crate) fn execute_selection_set<'a>(
                         // missing fields. If a field was missing, it should have been nullified,
                         // and if it was non nullable, the parent object would have been nullified.
                         // Unfortunately, we don't validate subgraph responses yet
+                        let field_type =
+                            lookup_field_type(&mut current_extended_type, current_type, schema, name.as_str());
                         if field_type
                             .as_ref()
                             .map(|ty| !ty.is_non_null())
@@ -81,6 +87,12 @@ pub(crate) fn execute_selection_set<'a>(
                     }
                     Some((key, value)) => {
                         if let Some(elements) = value.as_array() {
+                            let inner_type = if !selections.is_empty() {
+                                lookup_field_type(&mut current_extended_type, current_type, schema, name.as_str())
+                                    .map(|ty| ty.inner_named_type().as_str())
+                            } else {
+                                None
+                            };
                             let selected = elements
                                 .iter()
                                 .map(|element| {
@@ -89,9 +101,7 @@ pub(crate) fn execute_selection_set<'a>(
                                             element,
                                             selections,
                                             schema,
-                                            field_type
-                                                .as_ref()
-                                                .map(|ty| ty.inner_named_type().as_str()),
+                                            inner_type,
                                         )
                                     } else {
                                         element.clone()
@@ -100,14 +110,12 @@ pub(crate) fn execute_selection_set<'a>(
                                 .collect::<Vec<_>>();
                             output.insert(key.clone(), Value::Array(selected));
                         } else if !selections.is_empty() {
+                            let inner_type =
+                                lookup_field_type(&mut current_extended_type, current_type, schema, name.as_str())
+                                    .map(|ty| ty.inner_named_type().as_str());
                             output.insert(
                                 key.clone(),
-                                execute_selection_set(
-                                    value,
-                                    selections,
-                                    schema,
-                                    field_type.as_ref().map(|ty| ty.inner_named_type().as_str()),
-                                ),
+                                execute_selection_set(value, selections, schema, inner_type),
                             );
                         } else {
                             output.insert(key.clone(), value.clone());
