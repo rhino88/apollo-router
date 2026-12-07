@@ -1,0 +1,9 @@
+supergraph:
+  path: /graphql
+  listen: 127.0.0.1:4000
+  query_planning:
+    incremental_planner:
+      enabled: true
+traffic_shaping:
+  all:
+    deduplicate_query: true
