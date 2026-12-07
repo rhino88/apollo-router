@@ -2,7 +2,6 @@
 
 #![allow(missing_docs)] // FIXME
 
-use std::cmp::min;
 use std::fmt;
 
 use num_traits::ToPrimitive;
@@ -175,6 +174,10 @@ impl ValueExt for Value {
     fn deep_merge(&mut self, other: Self) {
         match (self, other) {
             (Value::Object(a), Value::Object(b)) => {
+                if a.is_empty() {
+                    *a = b;
+                    return;
+                }
                 for (key, value) in b.into_iter() {
                     match a.entry(key) {
                         Entry::Vacant(e) => {
@@ -186,12 +189,19 @@ impl ValueExt for Value {
                     }
                 }
             }
-            (Value::Array(a), Value::Array(mut b)) => {
-                for (b_value, a_value) in b.drain(..min(a.len(), b.len())).zip(a.iter_mut()) {
+            (Value::Array(a), Value::Array(b)) => {
+                if a.is_empty() {
+                    *a = b;
+                    return;
+                }
+                let mut b_iter = b.into_iter();
+                for a_value in a.iter_mut() {
+                    let Some(b_value) = b_iter.next() else {
+                        break;
+                    };
                     a_value.deep_merge(b_value);
                 }
-
-                a.extend(b);
+                a.extend(b_iter);
             }
             (_, Value::Null) => {}
             (Value::Object(_), Value::Array(_)) => {
@@ -211,16 +221,18 @@ impl ValueExt for Value {
     fn type_aware_deep_merge(&mut self, other: Self, schema: &Schema) {
         match (self, other) {
             (Value::Object(a), Value::Object(b)) => {
+                if a.is_empty() {
+                    *a = b;
+                    return;
+                }
                 for (key, value) in b.into_iter() {
-                    let k = key.clone();
+                    let is_typename = key.as_str() == TYPENAME;
                     match a.entry(key) {
                         Entry::Vacant(e) => {
                             e.insert(value);
                         }
                         Entry::Occupied(e) => match (e.into_mut(), value) {
-                            (Value::String(type1), Value::String(type2))
-                                if k.as_str() == TYPENAME =>
-                            {
+                            (Value::String(type1), Value::String(type2)) if is_typename => {
                                 // If type1 is a subtype of type2, we skip this overwrite to preserve the more specific `__typename`
                                 // in the response. Ideally, we could use `Schema::is_implementation`, but that looks to be buggy
                                 // and does not catch the problem we are trying to resolve.
@@ -233,12 +245,19 @@ impl ValueExt for Value {
                     }
                 }
             }
-            (Value::Array(a), Value::Array(mut b)) => {
-                for (b_value, a_value) in b.drain(..min(a.len(), b.len())).zip(a.iter_mut()) {
+            (Value::Array(a), Value::Array(b)) => {
+                if a.is_empty() {
+                    *a = b;
+                    return;
+                }
+                let mut b_iter = b.into_iter();
+                for a_value in a.iter_mut() {
+                    let Some(b_value) = b_iter.next() else {
+                        break;
+                    };
                     a_value.type_aware_deep_merge(b_value, schema);
                 }
-
-                a.extend(b);
+                a.extend(b_iter);
             }
             (_, Value::Null) => {}
             (Value::Object(_), Value::Array(_)) => {
