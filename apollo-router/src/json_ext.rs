@@ -114,6 +114,7 @@ pub(crate) trait ValueExt {
     fn from_path(path: &Path, value: Value) -> Value;
 
     /// Insert a `Value` at a `Path`
+    #[allow(dead_code)]
     #[track_caller]
     fn insert(&mut self, path: &Path, value: Value) -> Result<(), FetchError>;
 
@@ -421,20 +422,15 @@ impl ValueExt for Value {
                 &PathElement::Index(index) => match current_node {
                     Value::Array(a) => {
                         // add more elements if the index is after the end
-                        for _ in a.len()..index + 1 {
-                            a.push(Value::default());
+                        if a.len() <= index {
+                            a.resize(index + 1, Value::Null);
                         }
                         current_node = a
                             .get_mut(index)
                             .expect("we just created the value at that index");
                     }
                     Value::Null => {
-                        let mut a = Vec::new();
-                        for _ in 0..index + 1 {
-                            a.push(Value::default());
-                        }
-
-                        *current_node = Value::Array(a);
+                        *current_node = Value::Array(vec![Value::Null; index + 1]);
                         current_node = current_node
                             .as_array_mut()
                             .expect("current_node was just set to a Value::Array")
@@ -456,14 +452,15 @@ impl ValueExt for Value {
                                 .expect("the value at that key was just inserted");
                         }
                         Value::Null => {
-                            let mut m = Map::new();
+                            let mut m = Map::with_capacity(1);
                             m.insert(k.as_str(), Value::default());
 
                             *current_node = Value::Object(m);
                             current_node = current_node
                                 .as_object_mut()
                                 .expect("current_node was just set to a Value::Object")
-                                .get_mut(k.as_str())
+                                .values_mut()
+                                .next()
                                 .expect("the value at that key was just inserted");
                         }
                         _other => {
@@ -565,6 +562,7 @@ impl ValueExt for Value {
     }
 }
 
+#[allow(dead_code)]
 fn filter_type_conditions(value: Value, type_conditions: &Option<TypeConditions>) -> Value {
     if let Some(tc) = type_conditions {
         match value {
@@ -586,6 +584,323 @@ fn filter_type_conditions(value: Value, type_conditions: &Option<TypeConditions>
         }
     }
     value
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactPathElement {
+    Key(u32),
+    Index(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InvertedPaths {
+    pub(crate) keys: Vec<ByteString>,
+    pub(crate) paths: Vec<Vec<Vec<CompactPathElement>>>,
+}
+
+impl InvertedPaths {
+    pub(crate) fn keys(&self) -> &[ByteString] {
+        &self.keys
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&[Vec<CompactPathElement>]> {
+        self.paths.get(index).map(Vec::as_slice)
+    }
+
+    pub(crate) fn to_path(&self, compact: &[CompactPathElement]) -> Path {
+        Path(
+            compact
+                .iter()
+                .map(|elem| match *elem {
+                    CompactPathElement::Key(idx) => {
+                        PathElement::Key(self.keys[idx as usize].as_str().to_string(), None)
+                    }
+                    CompactPathElement::Index(i) => PathElement::Index(i),
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn iter_paths(&self) -> impl Iterator<Item = Path> + '_ {
+        self.paths
+            .iter()
+            .flat_map(|group| group.iter().map(|compact| self.to_path(compact)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_paths(&self) -> Vec<Vec<Path>> {
+        self.paths
+            .iter()
+            .map(|group| group.iter().map(|c| self.to_path(c)).collect())
+            .collect()
+    }
+}
+
+impl From<Vec<Vec<Path>>> for InvertedPaths {
+    fn from(groups: Vec<Vec<Path>>) -> Self {
+        let mut keys: Vec<ByteString> = Vec::new();
+        let mut intern = |s: &str| -> u32 {
+            if let Some(pos) = keys.iter().position(|k| k.as_str() == s) {
+                pos as u32
+            } else {
+                let idx = keys.len() as u32;
+                keys.push(ByteString::from(s));
+                idx
+            }
+        };
+        let paths = groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|p| {
+                        p.0.into_iter()
+                            .filter_map(|elem| match elem {
+                                PathElement::Key(k, _) => Some(CompactPathElement::Key(intern(&k))),
+                                PathElement::Index(i) => Some(CompactPathElement::Index(i)),
+                                PathElement::Flatten(_) | PathElement::Fragment(_) => None,
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        Self { keys, paths }
+    }
+}
+
+pub(crate) fn insert_compact_path(
+    root: &mut Value,
+    keys: &[ByteString],
+    path: &[CompactPathElement],
+    value: Value,
+) -> Result<(), FetchError> {
+    let mut current_node = root;
+
+    for &elem in path {
+        match elem {
+            CompactPathElement::Index(index) => match current_node {
+                Value::Array(a) => {
+                    if a.len() <= index {
+                        a.resize(index + 1, Value::Null);
+                    }
+                    current_node = a
+                        .get_mut(index)
+                        .expect("we just created the value at that index");
+                }
+                Value::Null => {
+                    *current_node = Value::Array(vec![Value::Null; index + 1]);
+                    current_node = current_node
+                        .as_array_mut()
+                        .expect("current_node was just set to a Value::Array")
+                        .get_mut(index)
+                        .expect("we just created the value at that index");
+                }
+                _ => {
+                    return Err(FetchError::ExecutionPathNotFound {
+                        reason: "expected an array".to_string(),
+                    });
+                }
+            },
+            CompactPathElement::Key(k_idx) => {
+                let key = &keys[k_idx as usize];
+                match current_node {
+                    Value::Object(o) => {
+                        current_node = o
+                            .get_mut(key.as_str())
+                            .expect("the value at that key was just inserted");
+                    }
+                    Value::Null => {
+                        let mut m = Map::with_capacity(1);
+                        m.insert(key.clone(), Value::Null);
+
+                        *current_node = Value::Object(m);
+                        current_node = current_node
+                            .as_object_mut()
+                            .expect("current_node was just set to a Value::Object")
+                            .values_mut()
+                            .next()
+                            .expect("the value at that key was just inserted");
+                    }
+                    _ => {
+                        return Err(FetchError::ExecutionPathNotFound {
+                            reason: "expected an object".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    *current_node = value;
+    Ok(())
+}
+
+pub(crate) fn select_values_and_compact_paths<'a, F>(
+    data: &'a Value,
+    schema: &Schema,
+    path: &'a Path,
+    keys: &mut Vec<ByteString>,
+    mut f: F,
+) where
+    F: FnMut(&[CompactPathElement], &'a Value),
+{
+    let mut key_indices = Vec::with_capacity(path.0.len());
+    for elem in &path.0 {
+        if let PathElement::Key(k, _) = elem {
+            let idx = if let Some(pos) = keys.iter().position(|existing| existing.as_str() == k.as_str()) {
+                pos as u32
+            } else {
+                let idx = keys.len() as u32;
+                keys.push(ByteString::from(k.as_str()));
+                idx
+            };
+            key_indices.push(idx);
+        } else {
+            key_indices.push(u32::MAX);
+        }
+    }
+
+    let mut parent = Vec::with_capacity(path.0.len());
+    iterate_path_compact(schema, &mut parent, &path.0, &key_indices, data, &mut f);
+}
+
+fn iterate_path_compact<'a, F>(
+    schema: &Schema,
+    parent: &mut Vec<CompactPathElement>,
+    path: &'a [PathElement],
+    key_indices: &[u32],
+    data: &'a Value,
+    f: &mut F,
+) where
+    F: FnMut(&[CompactPathElement], &'a Value),
+{
+    match path.first() {
+        None => f(parent, data),
+        Some(PathElement::Flatten(type_conditions)) => {
+            if let Some(array) = data.as_array() {
+                for (i, value) in array.iter().enumerate() {
+                    if let Some(tc) = type_conditions {
+                        if !tc.is_empty() {
+                            if let Value::Object(o) = value
+                                && let Some(Value::String(type_name)) = o.get("__typename")
+                                && tc.iter().any(|tc| tc.as_str() == type_name.as_str())
+                            {
+                                parent.push(CompactPathElement::Index(i));
+                                iterate_path_compact(
+                                    schema,
+                                    parent,
+                                    &path[1..],
+                                    &key_indices[1..],
+                                    value,
+                                    f,
+                                );
+                                parent.pop();
+                            }
+
+                            if let Value::Array(array) = value {
+                                for (i, value) in array.iter().enumerate() {
+                                    if let Value::Object(o) = value
+                                        && let Some(Value::String(type_name)) = o.get("__typename")
+                                        && tc.iter().any(|tc| tc.as_str() == type_name.as_str())
+                                    {
+                                        parent.push(CompactPathElement::Index(i));
+                                        iterate_path_compact(
+                                            schema,
+                                            parent,
+                                            &path[1..],
+                                            &key_indices[1..],
+                                            value,
+                                            f,
+                                        );
+                                        parent.pop();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        parent.push(CompactPathElement::Index(i));
+                        iterate_path_compact(
+                            schema,
+                            parent,
+                            &path[1..],
+                            &key_indices[1..],
+                            value,
+                            f,
+                        );
+                        parent.pop();
+                    }
+                }
+            }
+        }
+        Some(PathElement::Index(i)) => {
+            if let Value::Array(a) = data
+                && let Some(value) = a.get(*i)
+            {
+                parent.push(CompactPathElement::Index(*i));
+                iterate_path_compact(schema, parent, &path[1..], &key_indices[1..], value, f);
+                parent.pop();
+            }
+        }
+        Some(PathElement::Key(k, type_conditions)) => {
+            let k_idx = key_indices[0];
+            if let Some(tc) = type_conditions {
+                if !tc.is_empty() {
+                    if let Value::Object(o) = data {
+                        if let Some(value) = o.get(k.as_str())
+                            && let Some(Value::String(type_name)) = value.get("__typename")
+                            && tc.iter().any(|tc| tc.as_str() == type_name.as_str())
+                        {
+                            parent.push(CompactPathElement::Key(k_idx));
+                            iterate_path_compact(
+                                schema,
+                                parent,
+                                &path[1..],
+                                &key_indices[1..],
+                                value,
+                                f,
+                            );
+                            parent.pop();
+                        }
+                    } else if let Value::Array(array) = data {
+                        for (i, value) in array.iter().enumerate() {
+                            if let Value::Object(o) = value
+                                && let Some(Value::String(type_name)) = o.get("__typename")
+                                && tc.iter().any(|tc| tc.as_str() == type_name.as_str())
+                            {
+                                parent.push(CompactPathElement::Index(i));
+                                iterate_path_compact(schema, parent, path, key_indices, value, f);
+                                parent.pop();
+                            }
+                        }
+                    }
+                }
+            } else if let Value::Object(o) = data {
+                if let Some(value) = o.get(k.as_str()) {
+                    parent.push(CompactPathElement::Key(k_idx));
+                    iterate_path_compact(schema, parent, &path[1..], &key_indices[1..], value, f);
+                    parent.pop();
+                }
+            } else if let Value::Array(array) = data {
+                for (i, value) in array.iter().enumerate() {
+                    parent.push(CompactPathElement::Index(i));
+                    iterate_path_compact(schema, parent, path, key_indices, value, f);
+                    parent.pop();
+                }
+            }
+        }
+        Some(PathElement::Fragment(name)) => {
+            if data.is_object_of_type(schema, name) {
+                iterate_path_compact(schema, parent, &path[1..], &key_indices[1..], data, f);
+            } else if let Value::Array(array) = data {
+                for (i, value) in array.iter().enumerate() {
+                    parent.push(CompactPathElement::Index(i));
+                    iterate_path_compact(schema, parent, path, key_indices, value, f);
+                    parent.pop();
+                }
+            }
+        }
+    }
 }
 
 fn iterate_path<'a, F>(

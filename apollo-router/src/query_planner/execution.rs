@@ -588,10 +588,10 @@ impl PlanNode {
                                             .iter()
                                             .any(|elem| matches!(elem, PathElement::Flatten(_)))
                                     {
-                                        for path in paths.iter().flatten() {
-                                            if err_path.equal_if_flattened(path) {
+                                        for path in paths.iter_paths() {
+                                            if err_path.equal_if_flattened(&path) {
                                                 let mut err = err.clone();
-                                                err.path = Some(path.clone());
+                                                err.path = Some(path);
                                                 errors.push(err);
                                             }
                                         }

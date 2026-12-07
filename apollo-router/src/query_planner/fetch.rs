@@ -164,7 +164,7 @@ pub(crate) struct FetchNode {
 #[derive(Default)]
 pub(crate) struct Variables {
     pub(crate) variables: Object,
-    pub(crate) inverted_paths: Vec<Vec<Path>>,
+    pub(crate) inverted_paths: Arc<json_ext::InvertedPaths>,
     pub(crate) contextual_arguments: Option<ContextualArguments>,
 }
 
@@ -192,29 +192,71 @@ impl Variables {
                     .map(|(variable_key, value)| (variable_key.clone(), value.clone()))
             }));
 
-            let mut inverted_paths: Vec<Vec<Path>> = Vec::new();
+            let mut keys: Vec<ByteString> = Vec::new();
+            let mut paths: Vec<Vec<Vec<json_ext::CompactPathElement>>> = Vec::new();
             let mut values: IndexSet<Value> = IndexSet::default();
-            data.select_values_and_paths(schema, current_dir, |path, value| {
-                // first get contextual values that are required
-                if let Some(context) = subgraph_context.as_mut() {
-                    context.execute_on_path(path);
-                }
+            if subgraph_context.is_some() {
+                data.select_values_and_paths(schema, current_dir, |path, value| {
+                    if let Some(context) = subgraph_context.as_mut() {
+                        context.execute_on_path(path);
+                    }
 
-                let mut value = execute_selection_set(value, requires, schema, None);
-                if value.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-                    rewrites::apply_rewrites(schema, &mut value, input_rewrites);
-                    match values.get_index_of(&value) {
-                        Some(index) => {
-                            inverted_paths[index].push(path.clone());
-                        }
-                        None => {
-                            inverted_paths.push(vec![path.clone()]);
-                            values.insert(value);
-                            debug_assert!(inverted_paths.len() == values.len());
+                    let mut value = execute_selection_set(value, requires, schema, None);
+                    if value.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                        rewrites::apply_rewrites(schema, &mut value, input_rewrites);
+                        let compact: Vec<json_ext::CompactPathElement> = path
+                            .0
+                            .iter()
+                            .filter_map(|elem| match elem {
+                                json_ext::PathElement::Key(k, _) => {
+                                    let idx = if let Some(pos) =
+                                        keys.iter().position(|e| e.as_str() == k.as_str())
+                                    {
+                                        pos as u32
+                                    } else {
+                                        let idx = keys.len() as u32;
+                                        keys.push(ByteString::from(k.as_str()));
+                                        idx
+                                    };
+                                    Some(json_ext::CompactPathElement::Key(idx))
+                                }
+                                json_ext::PathElement::Index(i) => {
+                                    Some(json_ext::CompactPathElement::Index(*i))
+                                }
+                                json_ext::PathElement::Flatten(_)
+                                | json_ext::PathElement::Fragment(_) => None,
+                            })
+                            .collect();
+                        let (index, inserted) = values.insert_full(value);
+                        if inserted {
+                            paths.push(vec![compact]);
+                            debug_assert!(paths.len() == values.len());
+                        } else {
+                            paths[index].push(compact);
                         }
                     }
-                }
-            });
+                });
+            } else {
+                json_ext::select_values_and_compact_paths(
+                    data,
+                    schema,
+                    current_dir,
+                    &mut keys,
+                    |path, value| {
+                        let mut value = execute_selection_set(value, requires, schema, None);
+                        if value.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+                            rewrites::apply_rewrites(schema, &mut value, input_rewrites);
+                            let (index, inserted) = values.insert_full(value);
+                            if inserted {
+                                paths.push(vec![path.to_vec()]);
+                                debug_assert!(paths.len() == values.len());
+                            } else {
+                                paths[index].push(path.to_vec());
+                            }
+                        }
+                    },
+                );
+            }
 
             if values.is_empty() {
                 return None;
@@ -229,7 +271,7 @@ impl Variables {
             variables.insert("representations", representations);
             Some(Variables {
                 variables,
-                inverted_paths,
+                inverted_paths: Arc::new(json_ext::InvertedPaths { keys, paths }),
                 contextual_arguments,
             })
         } else {
@@ -256,7 +298,7 @@ impl Variables {
                             .map(|(variable_key, value)| (variable_key.clone(), value.clone()))
                     })
                     .collect::<Object>(),
-                inverted_paths: Vec::new(),
+                inverted_paths: Arc::default(),
                 contextual_arguments: None,
             })
         }
@@ -271,7 +313,7 @@ impl FetchNode {
         subgraph_request: SubgraphRequest,
         current_dir: &Path,
         schema: &Schema,
-        paths: Vec<Vec<Path>>,
+        paths: Arc<json_ext::InvertedPaths>,
         operation_str: &str,
         variables: Map<ByteString, Value>,
         hoist_orphan_errors: bool,
@@ -303,7 +345,7 @@ impl FetchNode {
         }
 
         let (value, errors) =
-            self.response_at_path(schema, current_dir, paths, response, hoist_orphan_errors);
+            self.response_at_path(schema, current_dir, &paths, response, hoist_orphan_errors);
 
         (value, errors)
     }
@@ -347,78 +389,84 @@ impl FetchNode {
         &'a self,
         schema: &Schema,
         current_dir: &'a Path,
-        inverted_paths: Vec<Vec<Path>>,
+        inverted_paths: &json_ext::InvertedPaths,
         response: graphql::Response,
         hoist_orphan_errors: bool,
     ) -> (Value, Vec<Error>) {
         if !self.requires.is_empty() {
-            let entities_path = Path(vec![json_ext::PathElement::Key(
-                "_entities".to_string(),
-                None,
-            )]);
-
-            // when hoist_orphan_errors is enabled, the fallback_dir is the immediate parent of
-            // the current_dir when the current_dir is wildcarded (ie, @, which is PathElement::Flatten)
-            //
-            // this prevents error multiplication across array elements
-            let error_dir = if hoist_orphan_errors {
-                let pos = current_dir
-                    .0
-                    .iter()
-                    .position(|e| matches!(e, json_ext::PathElement::Flatten(_)));
-                match pos {
-                    Some(i) => Path(current_dir.0[..i].to_vec()),
-                    None => current_dir.clone(),
-                }
-            } else {
-                current_dir.clone()
-            };
-
             let mut errors: Vec<Error> = vec![];
-            for mut error in response.errors {
-                // the locations correspond to the subgraph query and cannot be linked to locations
-                // in the client query, so we remove them
-                error.locations = Vec::new();
+            if !response.errors.is_empty() {
+                let entities_path = Path(vec![json_ext::PathElement::Key(
+                    "_entities".to_string(),
+                    None,
+                )]);
 
-                // errors with path should be updated to the path of the entity they target
-                if let Some(ref path) = error.path {
-                    if path.starts_with(&entities_path) {
-                        // the error's path has the format '/_entities/1/other' so we ignore the
-                        // first element and then get the index
-                        match path.0.get(1) {
-                            Some(json_ext::PathElement::Index(i)) => {
-                                for values_path in
-                                    inverted_paths.get(*i).iter().flat_map(|v| v.iter())
-                                {
-                                    errors.push(
-                                        Error::builder()
-                                            .locations(error.locations.clone())
-                                            // append to the entity's path the error's path without
-                                            //`_entities` and the index
-                                            .path(Path::from_iter(
-                                                values_path.0.iter().chain(&path.0[2..]).cloned(),
-                                            ))
-                                            .message(error.message.clone())
-                                            .and_extension_code(error.extension_code())
-                                            .extensions(error.extensions.clone())
-                                            // re-use the original ID so we don't double count this error
-                                            .apollo_id(error.apollo_id())
-                                            .build(),
-                                    )
+                // when hoist_orphan_errors is enabled, the fallback_dir is the immediate parent of
+                // the current_dir when the current_dir is wildcarded (ie, @, which is PathElement::Flatten)
+                //
+                // this prevents error multiplication across array elements
+                let error_dir = if hoist_orphan_errors {
+                    let pos = current_dir
+                        .0
+                        .iter()
+                        .position(|e| matches!(e, json_ext::PathElement::Flatten(_)));
+                    match pos {
+                        Some(i) => Path(current_dir.0[..i].to_vec()),
+                        None => current_dir.clone(),
+                    }
+                } else {
+                    current_dir.clone()
+                };
+
+                for mut error in response.errors {
+                    // the locations correspond to the subgraph query and cannot be linked to locations
+                    // in the client query, so we remove them
+                    error.locations = Vec::new();
+
+                    // errors with path should be updated to the path of the entity they target
+                    if let Some(ref path) = error.path {
+                        if path.starts_with(&entities_path) {
+                            // the error's path has the format '/_entities/1/other' so we ignore the
+                            // first element and then get the index
+                            match path.0.get(1) {
+                                Some(json_ext::PathElement::Index(i)) => {
+                                    for compact_path in
+                                        inverted_paths.get(*i).iter().flat_map(|v| v.iter())
+                                    {
+                                        let values_path = inverted_paths.to_path(compact_path);
+                                        errors.push(
+                                            Error::builder()
+                                                .locations(error.locations.clone())
+                                                // append to the entity's path the error's path without
+                                                //`_entities` and the index
+                                                .path(Path::from_iter(
+                                                    values_path
+                                                        .0
+                                                        .into_iter()
+                                                        .chain(path.0[2..].iter().cloned()),
+                                                ))
+                                                .message(error.message.clone())
+                                                .and_extension_code(error.extension_code())
+                                                .extensions(error.extensions.clone())
+                                                // re-use the original ID so we don't double count this error
+                                                .apollo_id(error.apollo_id())
+                                                .build(),
+                                        )
+                                    }
+                                }
+                                _ => {
+                                    error.path = Some(error_dir.clone());
+                                    errors.push(error)
                                 }
                             }
-                            _ => {
-                                error.path = Some(error_dir.clone());
-                                errors.push(error)
-                            }
+                        } else {
+                            error.path = Some(error_dir.clone());
+                            errors.push(error);
                         }
                     } else {
                         error.path = Some(error_dir.clone());
                         errors.push(error);
                     }
-                } else {
-                    error.path = Some(error_dir.clone());
-                    errors.push(error);
                 }
             }
 
@@ -431,6 +479,7 @@ impl FetchNode {
 
                 if let Value::Array(array) = entities {
                     let mut value = Value::default();
+                    let keys = inverted_paths.keys();
 
                     for (index, mut entity) in array.into_iter().enumerate() {
                         rewrites::apply_rewrites(schema, &mut entity, &self.output_rewrites);
@@ -438,12 +487,19 @@ impl FetchNode {
                         if let Some(paths) = inverted_paths.get(index) {
                             if paths.len() > 1 {
                                 for path in &paths[1..] {
-                                    let _ = value.insert(path, entity.clone());
+                                    let _ = json_ext::insert_compact_path(
+                                        &mut value,
+                                        keys,
+                                        path,
+                                        entity.clone(),
+                                    );
                                 }
                             }
 
                             if let Some(path) = paths.first() {
-                                let _ = value.insert(path, entity);
+                                let _ = json_ext::insert_compact_path(
+                                    &mut value, keys, path, entity,
+                                );
                             }
                         }
                     }
@@ -684,7 +740,7 @@ mod tests {
             data,
             ..Default::default()
         };
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, expected);
@@ -733,7 +789,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -760,7 +816,7 @@ mod tests {
             .error(graphql::Error::builder().message("error 3").build())
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
@@ -789,7 +845,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("UNAUTHORIZED"));
@@ -839,7 +895,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, true);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -874,7 +930,7 @@ mod tests {
             .error(make_error(error_path))
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].path.as_ref().unwrap(), &expected_path);
@@ -899,7 +955,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert!(errors.is_empty());
         let top = value.as_object().unwrap().get("topField").unwrap();
@@ -924,7 +980,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert!(errors.is_empty());
         let arr = value
@@ -970,7 +1026,7 @@ mod tests {
             .build();
 
         let (_value, mut errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         // One error per path the entity landed at, each naming that path...
         assert_eq!(errors.len(), 2);
@@ -1008,7 +1064,7 @@ mod tests {
             .data(json!({"_entities": []}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert!(errors.is_empty());
         assert_eq!(value, Value::default());
@@ -1031,7 +1087,7 @@ mod tests {
             .build();
 
         let (value, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert!(errors.is_empty());
         let arr = value
@@ -1064,7 +1120,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1093,7 +1149,7 @@ mod tests {
         let (_, errors) = node.response_at_path(
             &schema,
             &current_dir,
-            vec![vec![Path(vec![key("data"), index(0)])]],
+            &json_ext::InvertedPaths::from(vec![vec![Path(vec![key("data"), index(0)])]]),
             response,
             false,
         );
@@ -1122,7 +1178,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert_eq!(errors.len(), 2);
         assert_eq!(
@@ -1150,7 +1206,7 @@ mod tests {
             )
             .build();
 
-        let (_, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (_, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert!(errors.is_empty());
     }
@@ -1173,7 +1229,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].extension_code().as_deref(), Some("FORBIDDEN"));
@@ -1205,7 +1261,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, false);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, false);
 
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -1228,7 +1284,7 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1244,7 +1300,7 @@ mod tests {
             .data(json!({"something": "else"}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1259,7 +1315,7 @@ mod tests {
             .error(graphql::Error::builder().message("subgraph error").build())
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1287,7 +1343,7 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 3);
@@ -1322,7 +1378,7 @@ mod tests {
             )
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 2);
@@ -1345,7 +1401,7 @@ mod tests {
             .data(json!({"_entities": "not_an_array"}))
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, false);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, false);
 
         assert_eq!(value, Value::Null);
         assert!(errors.is_empty());
@@ -1362,7 +1418,7 @@ mod tests {
             .error(graphql::Error::builder().message("bad entities").build())
             .build();
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1381,7 +1437,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (value, errors) = node.response_at_path(&schema, &current_dir, vec![], response, true);
+        let (value, errors) = node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::default(), response, true);
 
         assert_eq!(value, Value::Null);
         assert_eq!(errors.len(), 1);
@@ -1415,7 +1471,7 @@ mod tests {
             .build();
 
         let (_, errors) =
-            node.response_at_path(&schema, &current_dir, inverted_paths, response, true);
+            node.response_at_path(&schema, &current_dir, &json_ext::InvertedPaths::from(inverted_paths), response, true);
 
         assert_eq!(errors.len(), 3);
         assert_eq!(
@@ -1470,7 +1526,7 @@ mod tests {
         // Representation 0 (`id: 1`) came from t/0 and t/2; representation 1
         // (`id: 2`) came from t/1 alone.
         assert_eq!(
-            variables.inverted_paths,
+            variables.inverted_paths.to_paths(),
             vec![
                 vec![
                     Path(vec![key("t"), index(0)]),
