@@ -19,6 +19,7 @@ use tracing::instrument;
 
 use super::rewrites;
 use super::selection::execute_selection_set;
+use super::selection::execute_selection_set_layered;
 use super::subgraph_context::ContextualArguments;
 use super::subgraph_context::SubgraphContext;
 use crate::error::Error;
@@ -169,6 +170,7 @@ pub(crate) struct Variables {
 }
 
 impl Variables {
+    #[cfg(test)]
     #[instrument(skip_all, level = "debug", name = "make_variables")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -181,8 +183,43 @@ impl Variables {
         input_rewrites: &Option<Vec<rewrites::DataRewrite>>,
         context_rewrites: &Option<Vec<rewrites::DataRewrite>>,
     ) -> Option<Variables> {
+        Self::new_layered(
+            requires,
+            variable_usages,
+            &[data],
+            current_dir,
+            request,
+            schema,
+            input_rewrites,
+            context_rewrites,
+        )
+    }
+
+    #[instrument(skip_all, level = "debug", name = "make_variables")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_layered(
+        requires: &[requires_selection::Selection],
+        variable_usages: &[Arc<str>],
+        data_layers: &[&Value],
+        current_dir: &Path,
+        request: &Arc<http::Request<Request>>,
+        schema: &Schema,
+        input_rewrites: &Option<Vec<rewrites::DataRewrite>>,
+        context_rewrites: &Option<Vec<rewrites::DataRewrite>>,
+    ) -> Option<Variables> {
         let body = request.body();
-        let mut subgraph_context = SubgraphContext::new(data, schema, context_rewrites);
+        let materialized_for_context;
+        let mut subgraph_context = if context_rewrites.is_some() {
+            let root_data = if data_layers.len() == 1 {
+                data_layers[0]
+            } else {
+                materialized_for_context = json_ext::materialize_layers(data_layers, schema);
+                &materialized_for_context
+            };
+            SubgraphContext::new(root_data, schema, context_rewrites)
+        } else {
+            None
+        };
         if !requires.is_empty() {
             let mut variables = Object::with_capacity(1 + variable_usages.len());
 
@@ -196,6 +233,13 @@ impl Variables {
             let mut paths: Vec<Vec<Vec<json_ext::CompactPathElement>>> = Vec::new();
             let mut values: IndexSet<Value> = IndexSet::default();
             if subgraph_context.is_some() {
+                let materialized_owned;
+                let data = if data_layers.len() == 1 {
+                    data_layers[0]
+                } else {
+                    materialized_owned = json_ext::materialize_layers(data_layers, schema);
+                    &materialized_owned
+                };
                 data.select_values_and_paths(schema, current_dir, |path, value| {
                     if let Some(context) = subgraph_context.as_mut() {
                         context.execute_on_path(path);
@@ -237,13 +281,14 @@ impl Variables {
                     }
                 });
             } else {
-                json_ext::select_values_and_compact_paths(
-                    data,
+                json_ext::select_values_and_compact_paths_layered(
+                    data_layers,
                     schema,
                     current_dir,
                     &mut keys,
-                    |path, value| {
-                        let mut value = execute_selection_set(value, requires, schema, None);
+                    |path, leaf_layers| {
+                        let mut value =
+                            execute_selection_set_layered(leaf_layers, requires, schema, None);
                         if value.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
                             rewrites::apply_rewrites(schema, &mut value, input_rewrites);
                             let (index, inserted) = values.insert_full(value);
@@ -281,10 +326,7 @@ impl Variables {
             // the previous operation field) and the data is null. In that case, we recognize that we
             // should not perform the next fetch
             if !current_dir.is_empty()
-                && data
-                    .get_path(schema, current_dir)
-                    .map(|value| value.is_null())
-                    .unwrap_or(true)
+                && json_ext::is_path_null_or_missing_layered(data_layers, schema, current_dir)
             {
                 return None;
             }
