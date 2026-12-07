@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use ahash::AHashSet;
+
 use apollo_compiler::ExecutableDocument;
 use apollo_compiler::Name;
 use apollo_compiler::executable;
@@ -57,6 +59,44 @@ pub(crate) mod traverse;
 pub(crate) const TYPENAME: &str = "__typename";
 pub(crate) const ERROR_CODE_RESPONSE_VALIDATION: &str = "RESPONSE_VALIDATION_FAILED";
 pub(crate) const EXTENSIONS_VALUE_COMPLETION_KEY: &str = "valueCompletion";
+
+enum VisitedFragments<'a> {
+    Inline { buf: [&'a str; 8], len: usize },
+    Set(AHashSet<&'a str>),
+}
+
+impl<'a> VisitedFragments<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [""; 8],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, name: &'a str) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                if buf[..*len].contains(&name) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = name;
+                    *len += 1;
+                    true
+                } else {
+                    let mut set = AHashSet::with_capacity(16);
+                    set.extend(buf.iter().copied());
+                    set.insert(name);
+                    *self = Self::Set(set);
+                    true
+                }
+            }
+            Self::Set(set) => set.insert(name),
+        }
+    }
+}
 
 /// A GraphQL query.
 #[derive(Derivative, Serialize, Deserialize)]
@@ -423,9 +463,26 @@ impl Query {
         path: &mut Vec<ResponsePathElement<'b>>,
         selection_set: &'a [Selection],
     ) -> Result<(), InvalidValue> {
-        let inner_type = match field_type {
-            executable::Type::NonNullList(ty) => ty.clone().list(),
-            executable::Type::NonNullNamed(name) => executable::Type::Named(name.clone()),
+        let inner_result = match field_type {
+            executable::Type::NonNullList(ty) => {
+                self.format_list(parameters, input, ty, output, path, selection_set)
+            }
+            executable::Type::NonNullNamed(name) => match name.as_str() {
+                "Int" => self.format_integer(parameters, path, input, output),
+                "Float" => self.format_float(parameters, path, input, output),
+                "Boolean" => self.format_boolean(parameters, path, input, output),
+                "String" => self.format_string(parameters, path, input, output),
+                "Id" => self.format_id(parameters, path, input, output),
+                _ => self.format_named_type(
+                    parameters,
+                    field_type,
+                    input,
+                    name,
+                    output,
+                    path,
+                    selection_set,
+                ),
+            },
             // This function should never be called for non-nullable types
             _ => {
                 tracing::error!("`format_non_nullable_value` was called with a nullable type!!");
@@ -434,10 +491,12 @@ impl Query {
             }
         };
 
-        let inner_result =
-            self.format_value(parameters, &inner_type, input, output, path, selection_set);
-
         if output.is_null() {
+            let inner_type = match field_type {
+                executable::Type::NonNullList(ty) => ty.clone().list(),
+                executable::Type::NonNullNamed(name) => executable::Type::Named(name.clone()),
+                _ => unreachable!(),
+            };
             let message = format!("Null value found for non-nullable type {inner_type}");
             match inner_result {
                 Ok(()) => {
@@ -515,6 +574,9 @@ impl Query {
                 .iter_mut()
                 .enumerate()
                 .try_for_each(|(i, element)| {
+                    if element.is_null() && !output_array[i].is_null() {
+                        return Ok(());
+                    }
                     path.push(ResponsePathElement::Index(i));
                     let res = self.format_value(
                         parameters,
@@ -555,6 +617,23 @@ impl Query {
     }
 
     #[inline]
+    fn estimate_object_capacity(&self, selection_set: &[Selection]) -> usize {
+        let mut cap = 0;
+        for selection in selection_set {
+            match selection {
+                Selection::Field { .. } => cap += 1,
+                Selection::InlineFragment { selection_set, .. } => cap += selection_set.len(),
+                Selection::FragmentSpread { name, .. } => {
+                    if let Some(fragment) = self.fragments.get(name) {
+                        cap += fragment.selection_set.len();
+                    }
+                }
+            }
+        }
+        cap
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn format_named_type<'a: 'b, 'b>(
         &'a self,
@@ -568,24 +647,29 @@ impl Query {
     ) -> Result<(), InvalidValue> {
         // we cannot know about the expected format of custom scalars
         // so we must pass them directly to the client
-        match parameters.schema.types.get(type_name) {
+        let extended_type = parameters.schema.types.get(type_name);
+        match extended_type {
             Some(ExtendedType::Scalar(_)) => {
-                *output = input.clone();
+                *output = input.take();
                 return Ok(());
             }
             Some(ExtendedType::Enum(enum_type)) => {
-                *output = input
+                *output = if input
                     .as_str()
-                    .filter(|s| enum_type.values.contains_key(*s))
-                    .map(|_| input.clone())
-                    .unwrap_or_default();
+                    .is_some_and(|s| enum_type.values.contains_key(s))
+                {
+                    input.take()
+                } else {
+                    Value::Null
+                };
                 return Ok(());
             }
             _ => {}
         }
 
         if let Value::Object(input_object) = input {
-            if let Some(input_type) = input_object.get(TYPENAME).and_then(|val| val.as_str()) {
+            let input_typename = input_object.get(TYPENAME).and_then(|val| val.as_str());
+            if let Some(input_type) = input_typename {
                 // If there is a __typename, make sure the pointed type is a valid type of the
                 // schema. Otherwise, something is wrong, and in case we might be inadvertently
                 // leaking some data for an @inacessible type or something, nullify the whole
@@ -603,29 +687,27 @@ impl Query {
                 };
             }
 
+            let typename = match extended_type {
+                Some(ExtendedType::Interface(..) | ExtendedType::Union(..)) => input_typename
+                    .and_then(|s| apollo_compiler::ast::NamedType::new(s).ok())
+                    .map(apollo_compiler::ast::Type::Named),
+                _ => None,
+            };
+            let current_type = typename.as_ref().unwrap_or(field_type);
+
             if output.is_null() {
-                *output = Value::Object(Object::with_capacity(selection_set.len()));
+                let cap = self
+                    .estimate_object_capacity(selection_set)
+                    .min(input_object.len() + 1);
+                *output = Value::Object(Object::with_capacity(cap));
             }
             let output_object = output.as_object_mut().ok_or(InvalidValue)?;
-
-            let typename = input_object
-                .get(TYPENAME)
-                .and_then(|val| val.as_str())
-                .and_then(|s| apollo_compiler::ast::NamedType::new(s).ok())
-                .map(apollo_compiler::ast::Type::Named);
-
-            let current_type = match parameters.schema.types.get(field_type.inner_named_type()) {
-                Some(ExtendedType::Interface(..) | ExtendedType::Union(..)) => {
-                    typename.as_ref().unwrap_or(field_type)
-                }
-                _ => field_type,
-            };
 
             // The spec's `CollectFields` step 1: "if visitedFragments is not provided,
             // initialize it to the empty set". Each object gets a fresh set, so a
             // fragment applied on a nested object can neither suppress nor be
             // suppressed by the same fragment on an ancestor.
-            let mut visited_fragments = HashSet::new();
+            let mut visited_fragments = VisitedFragments::new();
 
             if let Err(err) = self.apply_selection_set(
                 selection_set,
@@ -662,10 +744,8 @@ impl Query {
     ) -> Result<(), InvalidValue> {
         // if the value is invalid, we do not insert it in the output object
         // which is equivalent to inserting null
-        if input.as_i64().is_some_and(|i| i32::try_from(i).is_ok())
-            || input.as_i64().is_some_and(|i| i32::try_from(i).is_ok())
-        {
-            *output = input.clone();
+        if input.as_i64().is_some_and(|i| i32::try_from(i).is_ok()) {
+            *output = input.take();
             Ok(())
         } else {
             *output = Value::Null;
@@ -693,7 +773,7 @@ impl Query {
         output: &mut Value,
     ) -> Result<(), InvalidValue> {
         if input.as_f64().is_some() {
-            *output = input.clone();
+            *output = input.take();
             Ok(())
         } else {
             *output = Value::Null;
@@ -721,7 +801,7 @@ impl Query {
         output: &mut Value,
     ) -> Result<(), InvalidValue> {
         if input.as_bool().is_some() {
-            *output = input.clone();
+            *output = input.take();
             Ok(())
         } else {
             *output = Value::Null;
@@ -749,7 +829,7 @@ impl Query {
         output: &mut Value,
     ) -> Result<(), InvalidValue> {
         if input.as_str().is_some() {
-            *output = input.clone();
+            *output = input.take();
             Ok(())
         } else {
             *output = Value::Null;
@@ -777,7 +857,7 @@ impl Query {
         output: &mut Value,
     ) -> Result<(), InvalidValue> {
         if input.is_string() || input.is_i64() || input.is_u64() || input.is_f64() {
-            *output = input.clone();
+            *output = input.take();
             Ok(())
         } else {
             *output = Value::Null;
@@ -810,7 +890,7 @@ impl Query {
         // recursive calls for inline fragments and fragment bodies on the same
         // object; each new object gets a fresh set from its caller in
         // `format_named_type`.
-        visited_fragments: &mut HashSet<&'a str>,
+        visited_fragments: &mut VisitedFragments<'a>,
     ) -> Result<(), InvalidValue> {
         // For skip and include, using .unwrap_or is legit here because
         // validate_variables should have already checked that
@@ -1043,7 +1123,7 @@ impl Query {
         // the second application can be skipped. This collapses exponential
         // fragment-of-fragment blowups (e.g. `L1 = ...L0 ...L0`, `L2 = ...L1 ...L1`,
         // ...) into linear work.
-        let mut visited_fragments: HashSet<&'a str> = HashSet::new();
+        let mut visited_fragments = VisitedFragments::new();
         self.apply_root_selection_set_cached(
             root_type_name,
             selection_set,
@@ -1064,7 +1144,7 @@ impl Query {
         input: &mut Object,
         output: &mut Object,
         path: &mut Vec<ResponsePathElement<'b>>,
-        visited_fragments: &mut HashSet<&'a str>,
+        visited_fragments: &mut VisitedFragments<'a>,
     ) -> Result<(), InvalidValue> {
         for selection in selection_set {
             match selection {
