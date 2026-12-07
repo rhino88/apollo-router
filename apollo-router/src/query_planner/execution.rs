@@ -74,9 +74,10 @@ impl QueryPlan {
         log::trace_query_plan(&self.root);
         let deferred_fetches = HashMap::new();
 
-        let (value, errors) = self
+        let mut value = initial_value.unwrap_or_default();
+        let errors = self
             .root
-            .execute_recursively(
+            .execute_into(
                 &ExecutionParameters {
                     context,
                     service_factory,
@@ -91,7 +92,7 @@ impl QueryPlan {
                     is_deferred: false,
                 },
                 &root,
-                &initial_value.unwrap_or_default(),
+                &mut value,
                 sender,
             )
             .await;
@@ -138,6 +139,229 @@ pub(crate) struct ExecutionParameters<'a> {
 }
 
 impl PlanNode {
+    pub(super) fn execute_into<'a>(
+        &'a self,
+        parameters: &'a ExecutionParameters<'a>,
+        current_dir: &'a Path,
+        value: &'a mut Value,
+        sender: mpsc::Sender<Response>,
+    ) -> future::BoxFuture<'a, Vec<Error>> {
+        Box::pin(async move {
+            tracing::trace!("executing plan:\n{:#?}", self);
+
+            match self {
+                PlanNode::Sequence { nodes } => {
+                    let mut errors = Vec::new();
+                    async {
+                        for node in nodes {
+                            let err = node
+                                .execute_into(parameters, current_dir, value, sender.clone())
+                                .in_current_span()
+                                .await;
+                            errors.extend(err);
+                        }
+                    }
+                    .instrument(tracing::info_span!(
+                        SEQUENCE_SPAN_NAME,
+                        "otel.kind" = "INTERNAL"
+                    ))
+                    .await;
+                    errors
+                }
+                PlanNode::Parallel { nodes } => {
+                    let mut errors = Vec::new();
+                    let mut results = Vec::with_capacity(nodes.len());
+                    async {
+                        let parent_ref: &Value = &*value;
+                        let mut stream: stream::FuturesUnordered<_> = nodes
+                            .iter()
+                            .map(|plan| {
+                                plan.execute_recursively(
+                                    parameters,
+                                    current_dir,
+                                    parent_ref,
+                                    sender.clone(),
+                                )
+                                .in_current_span()
+                            })
+                            .collect();
+
+                        while let Some((v, err)) = stream.next().in_current_span().await {
+                            results.push(v);
+                            errors.extend(err);
+                        }
+                    }
+                    .instrument(tracing::info_span!(
+                        PARALLEL_SPAN_NAME,
+                        "otel.kind" = "INTERNAL"
+                    ))
+                    .await;
+                    for v in results {
+                        value.type_aware_deep_merge(v, parameters.schema);
+                    }
+                    errors
+                }
+                PlanNode::Flatten(FlattenNode { path, node }) => {
+                    // Note that the span must be `info` as we need to pick this up in apollo tracing
+                    let current_dir = current_dir.join(path.remove_empty_key_root());
+                    node.execute_into(
+                        parameters,
+                        // this is the only command that actually changes the "current dir"
+                        &current_dir,
+                        value,
+                        sender,
+                    )
+                    .instrument(tracing::info_span!(
+                        FLATTEN_SPAN_NAME,
+                        "graphql.path" = %current_dir,
+                        "otel.kind" = "INTERNAL"
+                    ))
+                    .await
+                }
+                PlanNode::Defer {
+                    primary: Primary { node, .. },
+                    deferred,
+                } => {
+                    let mut errors = Vec::new();
+                    async {
+                        let mut deferred_fetches: HashMap<
+                            String,
+                            broadcast::Sender<(Value, Vec<Error>)>,
+                        > = HashMap::new();
+                        let mut futures = Vec::new();
+
+                        let (primary_sender, _) =
+                            tokio::sync::broadcast::channel::<(Value, Vec<Error>)>(1);
+
+                        for deferred_node in deferred {
+                            let fut = deferred_node
+                                .execute(
+                                    parameters,
+                                    value,
+                                    sender.clone(),
+                                    &primary_sender,
+                                    &mut deferred_fetches,
+                                )
+                                .in_current_span();
+
+                            futures.push(fut);
+                        }
+
+                        tokio::task::spawn(async move {
+                            join_all(futures).await;
+                        });
+
+                        if let Some(node) = node {
+                            let err = node
+                                .execute_into(
+                                    &ExecutionParameters {
+                                        context: parameters.context,
+                                        service_factory: parameters.service_factory,
+                                        schema: parameters.schema,
+                                        supergraph_request: parameters.supergraph_request,
+                                        deferred_fetches: &deferred_fetches,
+                                        query: parameters.query,
+                                        root_node: parameters.root_node,
+                                        subscription_handle: parameters.subscription_handle,
+                                        subscription_config: parameters.subscription_config,
+                                        subgraph_schemas: parameters.subgraph_schemas,
+                                        // Inherit the enclosing deferred status rather than
+                                        // resetting to false. This Defer's primary branch is only
+                                        // non-deferred when the Defer itself is not already nested
+                                        // under an outer DeferredNode; a doubly-nested defer keeps
+                                        // is_deferred = true for its primary branch.
+                                        is_deferred: parameters.is_deferred,
+                                    },
+                                    current_dir,
+                                    value,
+                                    sender,
+                                )
+                                .instrument(tracing::info_span!(
+                                    DEFER_PRIMARY_SPAN_NAME,
+                                    "otel.kind" = "INTERNAL"
+                                ))
+                                .await;
+                            errors.extend(err);
+
+                            let _ = primary_sender.send((value.clone(), errors.clone()));
+                        } else {
+                            let _ = primary_sender.send((value.clone(), errors.clone()));
+                            // primary response should be an empty object
+                            value.deep_merge(Value::Object(Default::default()));
+                        }
+                    }
+                    .instrument(tracing::info_span!(
+                        DEFER_SPAN_NAME,
+                        "otel.kind" = "INTERNAL"
+                    ))
+                    .await;
+                    errors
+                }
+                PlanNode::Condition {
+                    condition,
+                    if_clause,
+                    else_clause,
+                } => {
+                    let mut errors = Vec::new();
+                    async {
+                        let v = parameters
+                            .query
+                            .variable_value(
+                                condition.as_str(),
+                                &parameters.supergraph_request.body().variables,
+                            )
+                            .unwrap_or(&Value::Bool(true)); // the defer if clause is mandatory, and defaults to true
+
+                        if let &Value::Bool(true) = v {
+                            //FIXME: should we show an error if the if_node was not present?
+                            if let Some(node) = if_clause {
+                                let err = node
+                                    .execute_into(parameters, current_dir, value, sender.clone())
+                                    .instrument(tracing::info_span!(
+                                        CONDITION_IF_SPAN_NAME,
+                                        "otel.kind" = "INTERNAL"
+                                    ))
+                                    .await;
+                                errors.extend(err);
+                            } else if current_dir.is_empty() {
+                                // If the condition is on the root selection set and it's the only one
+                                // For queries like {get @skip(if: true) {id name}}
+                                value.deep_merge(Value::Object(Default::default()));
+                            }
+                        } else if let Some(node) = else_clause {
+                            let err = node
+                                .execute_into(parameters, current_dir, value, sender.clone())
+                                .instrument(tracing::info_span!(
+                                    CONDITION_ELSE_SPAN_NAME,
+                                    "otel.kind" = "INTERNAL"
+                                ))
+                                .await;
+                            errors.extend(err);
+                        } else if current_dir.is_empty() {
+                            // If the condition is on the root selection set and it's the only one
+                            // For queries like {get @include(if: false) {id name}}
+                            value.deep_merge(Value::Object(Default::default()));
+                        }
+                    }
+                    .instrument(tracing::info_span!(
+                        CONDITION_SPAN_NAME,
+                        "graphql.condition" = condition,
+                        "otel.kind" = "INTERNAL"
+                    ))
+                    .await;
+                    errors
+                }
+                PlanNode::Fetch(_) | PlanNode::Subscription { .. } => {
+                    let (v, err) = self
+                        .execute_recursively(parameters, current_dir, value, sender)
+                        .await;
+                    value.type_aware_deep_merge(v, parameters.schema);
+                    err
+                }
+            }
+        })
+    }
+
     pub(super) fn execute_recursively<'a>(
         &'a self,
         parameters: &'a ExecutionParameters<'a>,
@@ -152,19 +376,47 @@ impl PlanNode {
 
             match self {
                 PlanNode::Sequence { nodes } => {
-                    value = parent_value.clone();
+                    if nodes.is_empty() {
+                        return (Value::default(), Vec::new());
+                    }
+                    if parent_value.is_null() {
+                        let mut v = Value::default();
+                        let err = self
+                            .execute_into(parameters, current_dir, &mut v, sender)
+                            .await;
+                        return (v, err);
+                    }
+                    if nodes.len() == 1 {
+                        return async {
+                            nodes[0]
+                                .execute_recursively(parameters, current_dir, parent_value, sender)
+                                .in_current_span()
+                                .await
+                        }
+                        .instrument(tracing::info_span!(
+                            SEQUENCE_SPAN_NAME,
+                            "otel.kind" = "INTERNAL"
+                        ))
+                        .await;
+                    }
+                    let mut working = parent_value.clone();
+                    value = Value::default();
                     errors = Vec::new();
+                    let last_idx = nodes.len() - 1;
                     async {
-                        for node in nodes {
+                        for (idx, node) in nodes.iter().enumerate() {
                             let (v, err) = node
                                 .execute_recursively(
                                     parameters,
                                     current_dir,
-                                    &value,
+                                    &working,
                                     sender.clone(),
                                 )
                                 .in_current_span()
                                 .await;
+                            if idx < last_idx {
+                                working.type_aware_deep_merge(v.clone(), parameters.schema);
+                            }
                             value.type_aware_deep_merge(v, parameters.schema);
                             errors.extend(err);
                         }
