@@ -13,6 +13,7 @@ use apollo_compiler::executable::SelectionSet;
 use apollo_compiler::schema::ExtendedType;
 use apollo_federation::query_plan::serializable_document::SerializableDocument;
 use apollo_federation::subgraph::spec::ENTITIES_QUERY;
+use apollo_federation::utils::selection_set_or_empty;
 use serde_json_bytes::Value;
 
 use super::CostBySubgraph;
@@ -572,7 +573,7 @@ impl StaticCostCalculator {
 
         let child_cost = self.score_selection_set(
             ctx,
-            &field.selection_set,
+            &selection_set_or_empty(field),
             field.ty().inner_named_type(),
             &sizing.own_list_size_directives,
             &sizing.descended_list_sizes,
@@ -979,6 +980,18 @@ fn collect_fetches<'a>(
                 })
                 .collect(),
         ),
+        // One request, but it costs what its parts cost on their own: each part's entity fetch
+        // at its path.
+        PlanNode::EntityBatch(batch) => PlanCost::Sum(
+            batch
+                .parts
+                .iter()
+                .map(|part| {
+                    entity_counts.insert(&part.path);
+                    collect_fetch(&part.fetch, Some(&part.path), fetches)
+                })
+                .collect(),
+        ),
         // TODO: Evaluate the condition using the variables.
         PlanNode::Condition {
             condition: _,
@@ -1128,7 +1141,9 @@ impl<'schema> ResponseCostCalculator<'schema> {
                 response_field_cost += definition
                     .and_then(|d| d.type_cost_directive())
                     .map_or(1.0, |cost| cost.weight());
-                self.visit_selections(request, variables, &field.selection_set, children);
+                if let Some(selection_set) = &field.selection_set {
+                    self.visit_selections(request, variables, selection_set, children);
+                }
             }
         }
 
